@@ -1,9 +1,10 @@
 // ============================================================================
-// AGENT MON — COGNITIVE ENGINE v6.0 (LIVE INFOBOX + AGENTIC MULTILINGUAL RAG)
-// Fixes the exact bug where Wikipedia /summary omitted current officeholders
-// (PMs, Presidents, CEOs, latest versions) by extracting live Wikipedia
-// Section-0 Infoboxes + Search Snippets + GDELT News + CoinGecko + Open-Meteo.
-// Drop-in replacement for script.js (100% compatible with index.html & style.css).
+// AGENT MON — COGNITIVE ENGINE v6.5 (LIVE INFOBOX RAG + GEMINI-STYLE VOICE)
+// Features:
+// 1. Agentic Multilingual Search Planner + Live Wikipedia Infoboxes + News + Crypto + Weather
+// 2. Gemini Live-Style Hands-Free Voice Mode (Orb, Live Captions, Barge-In, EN/BN Auto-TTS)
+// 3. Inline Voice Dictation + Auto-Speak Toggle in Standard Chat
+// 4. Persistent Multi-Turn Memory + Safe Rich-Text Rendering
 // ============================================================================
 
 // --- 1. VERIFIED MONAD KNOWLEDGE BASE ---
@@ -72,15 +73,14 @@ const STORAGE_KEYS = Object.freeze({
   messages: "agentMon_memory_v6",
   profile: "agentMon_profile_v6",
   summary: "agentMon_summary_v6",
+  ttsEnabled: "agentMon_tts_enabled",
+  voiceLang: "agentMon_voice_lang",
   legacyV5: "agentMon_memory_v5",
-  legacyV4: "agentMon_memory_v4",
-  legacyV3: "agentMon_memory_v3",
-  legacyV2: "agentMon_memory_v2",
   legacyHtml: "monadChatHistory"
 });
 
 const DEFAULT_GREETING =
-  "gmonad! 💜 Agent Mon v6.0 online. Ask me anything in English, Bangla, or Banglish—I extract live Wikipedia Infoboxes, global news, crypto & weather data in real time and remember our conversation.";
+  "gmonad! 💜 Agent Mon v6.5 online. Type, tap the mic to dictate, or launch Live Voice Mode for a hands-free Gemini-style conversation.";
 
 let isTyping = false;
 
@@ -187,12 +187,395 @@ const MemoryEngine = {
     this.profile = {};
     this.summary = "";
     try {
-      Object.values(STORAGE_KEYS).forEach((k) => localStorage.removeItem(k));
+      localStorage.removeItem(STORAGE_KEYS.messages);
+      localStorage.removeItem(STORAGE_KEYS.profile);
+      localStorage.removeItem(STORAGE_KEYS.summary);
+      localStorage.removeItem(STORAGE_KEYS.legacyV5);
+      localStorage.removeItem(STORAGE_KEYS.legacyHtml);
     } catch (_) {}
   }
 };
 
-// --- 4. STEP 1: AGENTIC MULTILINGUAL SEARCH PLANNER ---
+// --- 4. GEMINI-STYLE VOICE ENGINE (STT + NATURAL TTS + LIVE HANDS-FREE MODE) ---
+const VoiceEngine = {
+  recognition: null,
+  supportedSTT: false,
+  supportedTTS: "speechSynthesis" in window,
+  isDictating: false,
+  isLiveActive: false,
+  isMuted: false,
+  isSpeaking: false,
+  autoSpeakChat: false,
+  lang: "en-US", // Toggles between "en-US" and "bn-BD"
+  voices: [],
+  liveSilenceTimer: null,
+  pendingTranscript: "",
+
+  init() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    this.supportedSTT = Boolean(SpeechRec);
+
+    try {
+      this.autoSpeakChat = localStorage.getItem(STORAGE_KEYS.ttsEnabled) === "true";
+      const savedLang = localStorage.getItem(STORAGE_KEYS.voiceLang);
+      if (savedLang === "bn-BD" || savedLang === "en-US") this.lang = savedLang;
+    } catch (_) {}
+
+    if (this.supportedTTS) {
+      const loadVoices = () => { this.voices = window.speechSynthesis.getVoices() || []; };
+      loadVoices();
+      window.speechSynthesis.onvoiceschanged = loadVoices;
+    }
+
+    this.syncUI();
+  },
+
+  // Primes mobile browser audio context on user gesture
+  unlockAudio() {
+    if (!this.supportedTTS) return;
+    try {
+      const silent = new SpeechSynthesisUtterance("");
+      silent.volume = 0;
+      window.speechSynthesis.speak(silent);
+    } catch (_) {}
+  },
+
+  syncUI() {
+    const ttsBtn = document.getElementById("voice-tts-toggle");
+    if (ttsBtn) {
+      ttsBtn.textContent = this.autoSpeakChat ? "🔊" : "🔇";
+      ttsBtn.classList.toggle("active-tts", this.autoSpeakChat);
+    }
+    const langBtn = document.getElementById("voice-lang-btn");
+    if (langBtn) {
+      langBtn.textContent = this.lang === "bn-BD" ? "বাংলা (BN)" : "English (EN)";
+    }
+  },
+
+  toggleAutoSpeak() {
+    this.unlockAudio();
+    this.autoSpeakChat = !this.autoSpeakChat;
+    if (!this.autoSpeakChat) this.stopSpeaking();
+    try { localStorage.setItem(STORAGE_KEYS.ttsEnabled, String(this.autoSpeakChat)); } catch (_) {}
+    this.syncUI();
+  },
+
+  toggleLanguage() {
+    this.lang = this.lang === "en-US" ? "bn-BD" : "en-US";
+    try { localStorage.setItem(STORAGE_KEYS.voiceLang, this.lang); } catch (_) {}
+    this.syncUI();
+    if (this.isLiveActive && !this.isMuted && !this.isSpeaking) {
+      this.stopRecognition();
+      setTimeout(() => this.startLiveListening(), 200);
+    }
+  },
+
+  setLiveVisual(state, statusText, captionText) {
+    const orbWrap = document.getElementById("voice-orb-container");
+    const statusEl = document.getElementById("voice-status-text");
+    const captionEl = document.getElementById("voice-live-caption");
+
+    if (orbWrap) {
+      orbWrap.classList.remove("state-idle", "state-listening", "state-thinking", "state-speaking", "state-muted");
+      orbWrap.classList.add(`state-${state}`);
+    }
+    if (statusEl && statusText !== undefined) statusEl.textContent = statusText;
+    if (captionEl && captionText !== undefined) captionEl.textContent = captionText;
+  },
+
+  // Strips markdown/symbols so TTS sounds clean and conversational
+  cleanForSpeech(text) {
+    return text
+      .replace(/```[\s\S]*?```/g, " code snippet ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/[*_~#>•]/g, " ")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/[\u{1F300}-\u{1FAFF}]/gu, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  },
+
+  // Selects best available neural/Google voice matching the reply's script (Bangla vs English)
+  pickBestVoice(text) {
+    if (!this.voices.length && this.supportedTTS) {
+      this.voices = window.speechSynthesis.getVoices() || [];
+    }
+    const hasBangla = /[\u0980-\u09FF]/.test(text);
+    const targetPrefix = hasBangla ? "bn" : "en";
+    const matching = this.voices.filter((v) => v.lang && v.lang.toLowerCase().startsWith(targetPrefix));
+
+    if (!matching.length) return null;
+    return (
+      matching.find((v) => /google|natural|neural|samantha|aria|jenny|guy/i.test(v.name)) ||
+      matching[0]
+    );
+  },
+
+  stopSpeaking() {
+    if (!this.supportedTTS) return;
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+    this.isSpeaking = false;
+  },
+
+  // Speaks response naturally in sentence chunks (prevents Chrome's 15-second TTS cutoff bug)
+  speak(text, onDone) {
+    if (!this.supportedTTS) {
+      if (onDone) onDone();
+      return;
+    }
+
+    const cleaned = this.cleanForSpeech(text);
+    if (!cleaned) {
+      if (onDone) onDone();
+      return;
+    }
+
+    this.stopSpeaking();
+    this.isSpeaking = true;
+
+    // Split into natural sentence chunks <= 180 chars
+    const rawChunks = cleaned.match(/[^.!?।\n]+[.!?।]?/g) || [cleaned];
+    const chunks = [];
+    for (const c of rawChunks) {
+      const trimmed = c.trim();
+      if (trimmed) chunks.push(trimmed);
+    }
+
+    const voice = this.pickBestVoice(cleaned);
+    const isBangla = /[\u0980-\u09FF]/.test(cleaned);
+    let idx = 0;
+
+    const speakNext = () => {
+      if (!this.isSpeaking || idx >= chunks.length) {
+        this.isSpeaking = false;
+        if (onDone) onDone();
+        return;
+      }
+
+      const utter = new SpeechSynthesisUtterance(chunks[idx]);
+      if (voice) utter.voice = voice;
+      utter.lang = voice ? voice.lang : (isBangla ? "bn-BD" : "en-US");
+      utter.rate = isBangla ? 1.0 : 1.04;
+      utter.pitch = 1.0;
+
+      utter.onend = () => {
+        idx++;
+        speakNext();
+      };
+      utter.onerror = () => {
+        this.isSpeaking = false;
+        if (onDone) onDone();
+      };
+
+      window.speechSynthesis.speak(utter);
+    };
+
+    speakNext();
+  },
+
+  stopRecognition() {
+    clearTimeout(this.liveSilenceTimer);
+    if (this.recognition) {
+      try {
+        this.recognition.onresult = null;
+        this.recognition.onend = null;
+        this.recognition.onerror = null;
+        this.recognition.stop();
+      } catch (_) {}
+      this.recognition = null;
+    }
+    this.isDictating = false;
+    const micBtn = document.getElementById("monad-mic-btn");
+    if (micBtn) micBtn.classList.remove("recording");
+  },
+
+  // --- MODE A: INLINE DICTATION (Standard Chat Mic Button) ---
+  toggleDictation() {
+    if (!this.supportedSTT) {
+      alert("Voice input requires Chrome, Edge, or Safari with Speech Recognition support.");
+      return;
+    }
+    this.unlockAudio();
+
+    if (this.isDictating) {
+      this.stopRecognition();
+      return;
+    }
+
+    this.stopSpeaking();
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const rec = new SpeechRec();
+    rec.lang = this.lang;
+    rec.interimResults = true;
+    rec.continuous = false;
+
+    const inputField = document.getElementById("monad-input-text");
+    const micBtn = document.getElementById("monad-mic-btn");
+    this.recognition = rec;
+    this.isDictating = true;
+    if (micBtn) micBtn.classList.add("recording");
+
+    let finalStr = "";
+
+    rec.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalStr += transcript + " ";
+        else interim += transcript;
+      }
+      if (inputField) inputField.value = (finalStr + interim).trim();
+    };
+
+    rec.onend = () => {
+      this.stopRecognition();
+      if (inputField && inputField.value.trim()) {
+        handleChat({ fromVoice: true });
+      }
+    };
+
+    rec.onerror = () => {
+      this.stopRecognition();
+    };
+
+    try { rec.start(); } catch (_) { this.stopRecognition(); }
+  },
+
+  // --- MODE B: GEMINI LIVE HANDS-FREE OVERLAY ---
+  openLiveMode() {
+    if (!this.supportedSTT) {
+      alert("Live Voice Mode requires a browser with Web Speech API support (Chrome / Edge / Safari).");
+      return;
+    }
+    this.unlockAudio();
+    this.stopRecognition();
+    this.stopSpeaking();
+
+    this.isLiveActive = true;
+    this.isMuted = false;
+    const overlay = document.getElementById("monad-voice-overlay");
+    const muteBtn = document.getElementById("voice-mute-btn");
+    if (overlay) {
+      overlay.classList.remove("hidden-voice");
+      overlay.classList.add("active-voice");
+      overlay.setAttribute("aria-hidden", "false");
+    }
+    if (muteBtn) muteBtn.classList.remove("muted");
+
+    this.startLiveListening();
+  },
+
+  closeLiveMode() {
+    this.isLiveActive = false;
+    this.isMuted = false;
+    this.stopRecognition();
+    this.stopSpeaking();
+
+    const overlay = document.getElementById("monad-voice-overlay");
+    if (overlay) {
+      overlay.classList.remove("active-voice");
+      overlay.classList.add("hidden-voice");
+      overlay.setAttribute("aria-hidden", "true");
+    }
+  },
+
+  toggleLiveMute() {
+    if (!this.isLiveActive) return;
+    this.isMuted = !this.isMuted;
+    const muteBtn = document.getElementById("voice-mute-btn");
+    if (muteBtn) muteBtn.classList.toggle("muted", this.isMuted);
+
+    if (this.isMuted) {
+      this.stopRecognition();
+      this.stopSpeaking();
+      this.setLiveVisual("muted", "Muted", "Tap the mic button to resume.");
+    } else {
+      this.startLiveListening();
+    }
+  },
+
+  // Barge-in: tapping the orb while speaking immediately interrupts and listens
+  handleOrbTap() {
+    if (!this.isLiveActive) return;
+    if (this.isMuted) {
+      this.toggleLiveMute();
+      return;
+    }
+    if (this.isSpeaking) {
+      this.stopSpeaking();
+      this.startLiveListening();
+    } else if (!isTyping) {
+      this.stopRecognition();
+      this.startLiveListening();
+    }
+  },
+
+  startLiveListening() {
+    if (!this.isLiveActive || this.isMuted || isTyping) return;
+
+    this.stopRecognition();
+    this.pendingTranscript = "";
+    this.setLiveVisual("listening", "Listening...", "Speak naturally — tap orb to interrupt.");
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const rec = new SpeechRec();
+    rec.lang = this.lang;
+    rec.interimResults = true;
+    rec.continuous = false;
+    this.recognition = rec;
+
+    rec.onresult = (event) => {
+      let interim = "";
+      let finalChunk = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const t = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalChunk += t + " ";
+        else interim += t;
+      }
+      if (finalChunk) this.pendingTranscript += finalChunk;
+      const preview = (this.pendingTranscript + interim).trim();
+      if (preview) this.setLiveVisual("listening", "Listening...", preview);
+    };
+
+    rec.onend = async () => {
+      this.recognition = null;
+      if (!this.isLiveActive || this.isMuted) return;
+
+      const spoken = this.pendingTranscript.trim();
+      if (spoken) {
+        this.setLiveVisual("thinking", "Thinking...", spoken);
+        const reply = await handleChat({ fromLive: true, overrideText: spoken });
+        if (this.isLiveActive && !this.isMuted && reply) {
+          this.setLiveVisual("speaking", "Speaking...", reply.slice(0, 220) + (reply.length > 220 ? "..." : ""));
+          this.speak(reply, () => {
+            if (this.isLiveActive && !this.isMuted) {
+              setTimeout(() => this.startLiveListening(), 250);
+            }
+          });
+        }
+      } else {
+        // Auto-restart listening smoothly if silence ended the session
+        setTimeout(() => this.startLiveListening(), 300);
+      }
+    };
+
+    rec.onerror = (e) => {
+      this.recognition = null;
+      if (!this.isLiveActive || this.isMuted) return;
+      if (e.error === "not-allowed") {
+        this.setLiveVisual("muted", "Mic Blocked", "Please allow microphone permission in your browser.");
+        this.isMuted = true;
+      } else {
+        setTimeout(() => this.startLiveListening(), 500);
+      }
+    };
+
+    try { rec.start(); } catch (_) {}
+  }
+};
+
+// --- 5. STEP 1: AGENTIC MULTILINGUAL SEARCH PLANNER ---
 function isPureCasualChitchat(text) {
   const clean = text.trim().toLowerCase();
   const words = clean.split(/\s+/).filter(Boolean).length;
@@ -276,7 +659,7 @@ async function planSearchWithLLM(userQuery, recentMessages) {
   };
 }
 
-// --- 5. STEP 2: LIVE WIKIPEDIA INFOBOX + NEWS + CRYPTO + WEATHER EXTRACTORS ---
+// --- 6. STEP 2: LIVE WIKIPEDIA INFOBOX + NEWS + CRYPTO + WEATHER EXTRACTORS ---
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -291,13 +674,11 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
   }
 }
 
-// Cleans raw MediaWiki Infobox wikitext into crisp, readable "Key: Value" facts
 function extractCleanInfobox(wikitext) {
   if (!wikitext || typeof wikitext !== "string") return "";
   const lines = wikitext.split("\n");
   const facts = [];
 
-  // Key infobox fields that hold live ground truth (incumbents, leaders, CEOs, versions, dates)
   const priorityKeyRegex = /^\|\s*(incumbent|incumbentsince|acting|leader_title\d*|leader_name\d*|head_of_government|prime_minister|president|chief_adviser|chancellor|monarch|officeholder|ceo|key_people|founder|founders|latest_release_version|latest_release_date|population_estimate|gdp_nominal|status|successor|predecessor|appointer|term_start)\s*=\s*(.+)$/i;
 
   for (const rawLine of lines) {
@@ -306,7 +687,6 @@ function extractCleanInfobox(wikitext) {
     const key = m[1].trim();
     let val = m[2].trim();
 
-    // Strip wiki refs, HTML comments, templates, and wiki link brackets
     val = val
       .replace(/<!--[\s\S]*?-->/g, "")
       .replace(/<ref[^>]*>[\s\S]*?<\/ref>/gi, "")
@@ -321,16 +701,12 @@ function extractCleanInfobox(wikitext) {
       .replace(/\s+/g, " ")
       .trim();
 
-    if (val && val.length > 1 && val.length < 220) {
-      facts.push(`${key}: ${val}`);
-    }
+    if (val && val.length > 1 && val.length < 220) facts.push(`${key}: ${val}`);
     if (facts.length >= 14) break;
   }
-
   return facts.join(" | ");
 }
 
-// Fetches Wikipedia Search Snippets + Live Section-0 Infobox + Intro Extract (100% CORS)
 async function fetchWikipediaWithInfobox(wikiQuery) {
   if (!wikiQuery || wikiQuery.length < 2) return null;
 
@@ -343,8 +719,6 @@ async function fetchWikipediaWithInfobox(wikiQuery) {
   if (!Array.isArray(hits) || hits.length === 0) return null;
 
   const titles = hits.slice(0, 2).map((h) => h.title).join("|");
-
-  // Single fast API call gets BOTH Section 0 raw wikitext (Infobox!) AND plain-text intro
   const detail = await fetchJsonWithTimeout(
     `https://en.wikipedia.org/w/api.php?action=query&prop=revisions|extracts&rvprop=content&rvsection=0&rvslots=main&exintro=1&explaintext=1&redirects=1&titles=${encodeURIComponent(titles)}&format=json&origin=*`,
     {},
@@ -366,7 +740,6 @@ async function fetchWikipediaWithInfobox(wikiQuery) {
     blocks.push(parts.join("\n"));
   }
 
-  // Also include search snippets in case the answer is in a body section
   const snippetLines = hits
     .slice(0, 3)
     .map((h) => `• ${h.title}: ${(h.snippet || "").replace(/<[^>]+>/g, "")}`)
@@ -542,33 +915,31 @@ function retrieveMonadContext(query) {
   return matched;
 }
 
-// --- 6. STEP 3: STRICTLY GROUNDED SYNTHESIS ENGINE ---
-function buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks) {
+// --- 7. STEP 3: STRICTLY GROUNDED SYNTHESIS ENGINE ---
+function buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks, isLiveVoice) {
   const nowStr = new Date().toLocaleString("en-US", {
     weekday: "short", year: "numeric", month: "short", day: "numeric",
     hour: "2-digit", minute: "2-digit", timeZoneName: "short"
   });
+
+  const voiceRule = isLiveVoice
+    ? "- VOICE MODE ACTIVE: Reply in natural, spoken conversational sentences (2–4 concise sentences max). Avoid bullet lists, URLs, or markdown symbols so it sounds great when spoken aloud."
+    : "- Be direct, concise, and natural. Use **bold** for key names/facts and `- ` for bullets. No `###` headers or raw HTML.";
 
   const sections = [
     "You are Agent Mon — a sharp, warm, and genuinely intelligent AI assistant native to the Monad ecosystem.",
     `CURRENT REAL-WORLD DATE & TIME: ${nowStr}.`,
     "CRITICAL GROUNDING RULES:",
     "- Reply in the SAME language/style the user used (Bangla, Banglish, or English).",
-    "- ALWAYS trust the `INFOBOX (LIVE GROUND TRUTH)` and `LIVE ONLINE DATA` below over your own older training memory. If the Infobox lists an `incumbent`, `prime_minister`, `chief_adviser`, `president`, or `leader_name`, that is the verified current truth.",
+    "- ALWAYS trust the `INFOBOX (LIVE GROUND TRUTH)` and `LIVE ONLINE DATA` below over your own older training memory.",
     "- NEVER ask the user to clarify their timezone or what 'current' means.",
     "- If the user asks for a future prediction/forecast, ground it in the live data/trends below and present realistic Base, Upside, and Downside scenarios.",
-    "- Be direct, concise, and natural. Use **bold** for key names/facts and `- ` for bullets. No `###` headers or raw HTML."
+    voiceRule
   ];
 
-  if (MemoryEngine.profile.name) {
-    sections.push(`REMEMBERED USER NAME: ${MemoryEngine.profile.name}`);
-  }
-  if (MemoryEngine.summary) {
-    sections.push("EARLIER CONVERSATION CONTEXT:\n" + MemoryEngine.summary);
-  }
-  if (ragFacts.length) {
-    sections.push("VERIFIED MONAD KNOWLEDGE:\n- " + ragFacts.join("\n- "));
-  }
+  if (MemoryEngine.profile.name) sections.push(`REMEMBERED USER NAME: ${MemoryEngine.profile.name}`);
+  if (MemoryEngine.summary) sections.push("EARLIER CONVERSATION CONTEXT:\n" + MemoryEngine.summary);
+  if (ragFacts.length) sections.push("VERIFIED MONAD KNOWLEDGE:\n- " + ragFacts.join("\n- "));
   if (liveDataBlocks.length) {
     sections.push(
       "LIVE ONLINE DATA EXTRACTED RIGHT NOW (OVERRIDES ALL OLD TRAINING MEMORY):\n\n" +
@@ -623,7 +994,7 @@ function sanitizeModelText(raw) {
     .replace(/\n{3,}/g, "\n\n");
 }
 
-// --- 7. SAFE RICH-TEXT RENDERER & UI ---
+// --- 8. SAFE RICH-TEXT RENDERER & UI ---
 function scrollToBottom() {
   const chatBox = document.getElementById("monad-chat-box");
   if (!chatBox) return;
@@ -678,13 +1049,15 @@ function appendBubble(role, text, formatRich = false) {
 function setInputLocked(locked) {
   const inputField = document.getElementById("monad-input-text");
   const sendBtn = document.getElementById("monad-send-btn");
+  const micBtn = document.getElementById("monad-mic-btn");
   isTyping = locked;
   if (inputField) inputField.readOnly = locked;
   if (sendBtn) sendBtn.disabled = locked;
+  if (micBtn) micBtn.disabled = locked;
 }
 
 function typeWriterEffect(element, text, index, callback) {
-  if (document.hidden) {
+  if (document.hidden || VoiceEngine.isLiveActive) {
     renderRichText(element, text);
     scrollToBottom();
     if (callback) callback();
@@ -731,6 +1104,7 @@ function startGreeting() {
 
 function clearChat() {
   if (isTyping) return;
+  VoiceEngine.stopSpeaking();
   MemoryEngine.clear();
   const chatBox = document.getElementById("monad-chat-box");
   chatBox.innerHTML = '<div class="monad-msg-row"><span class="monad-bot-bubble" id="cleared-bubble"></span></div>';
@@ -743,23 +1117,30 @@ function clearChat() {
   );
 }
 
-// --- 8. MAIN ORCHESTRATOR ---
-async function handleChat() {
-  if (isTyping) return;
+// --- 9. MAIN ORCHESTRATOR (UNIFIED FOR TEXT, DICTATION & LIVE VOICE) ---
+async function handleChat(options = {}) {
+  if (isTyping) return "";
   const inputField = document.getElementById("monad-input-text");
   const chatBox = document.getElementById("monad-chat-box");
-  if (!inputField || !chatBox) return;
+  if (!chatBox) return "";
 
-  const userVal = inputField.value.trim().substring(0, 1800);
-  if (!userVal) return;
+  const rawText = options.overrideText !== undefined
+    ? options.overrideText
+    : (inputField ? inputField.value : "");
+  const userVal = rawText.trim().substring(0, 1800);
+  if (!userVal) return "";
+
+  if (!options.fromLive) VoiceEngine.stopSpeaking();
 
   appendBubble("user", userVal);
   const priorHistory = MemoryEngine.getContextWindow();
   MemoryEngine.addMessage("user", userVal);
   scrollToBottom();
 
-  inputField.value = "";
-  inputField.blur();
+  if (inputField && !options.fromLive) {
+    inputField.value = "";
+    inputField.blur();
+  }
   setInputLocked(true);
 
   const typingDiv = document.createElement("div");
@@ -770,6 +1151,9 @@ async function handleChat() {
 
   const setStatus = (msg) => {
     typingDiv.innerHTML = `<span class="monad-bot-bubble typing-indicator">${msg}</span>`;
+    if (options.fromLive) {
+      VoiceEngine.setLiveVisual("thinking", msg.replace(/^>\s*/, ""), undefined);
+    }
   };
 
   // STEP 1: Agentic Multilingual Search Planner
@@ -784,7 +1168,7 @@ async function handleChat() {
   }
 
   // STEP 3: Grounded Final LLM Synthesis
-  const systemPrompt = buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks);
+  const systemPrompt = buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks, Boolean(options.fromLive));
   const contextWindow = MemoryEngine.getContextWindow();
 
   let reply = "";
@@ -801,20 +1185,31 @@ async function handleChat() {
   if (chatBox.contains(typingDiv)) chatBox.removeChild(typingDiv);
   const botBubble = appendBubble("assistant", "");
 
-  typeWriterEffect(botBubble, reply, 0, () => {
-    setInputLocked(false);
-    if (window.innerWidth > 768) inputField.focus();
+  await new Promise((resolve) => {
+    typeWriterEffect(botBubble, reply, 0, () => {
+      setInputLocked(false);
+      if (!options.fromLive && window.innerWidth > 768 && inputField) inputField.focus();
+      resolve();
+    });
   });
+
+  // In standard chat, speak aloud if Auto-Speak is enabled or user dictated via mic
+  if (!options.fromLive && (VoiceEngine.autoSpeakChat || options.fromVoice)) {
+    VoiceEngine.speak(reply);
+  }
+
+  return reply;
 }
 
-// --- 9. DOM READY & SPA ROUTING ---
+// --- 10. DOM READY & SPA ROUTING ---
 document.addEventListener("DOMContentLoaded", () => {
   console.log(
-    "%c AGENT MON · COGNITIVE ENGINE v6.0 (LIVE INFOBOX RAG) ",
-    "background: #8D6BFF; color: white; font-size: 15px; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
+    "%c AGENT MON · COGNITIVE ENGINE v6.5 (GEMINI LIVE VOICE + INFOBOX RAG) ",
+    "background: #8D6BFF; color: white; font-size: 14px; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
   );
 
   MemoryEngine.init();
+  VoiceEngine.init();
 
   const splashScreen = document.getElementById("monad-splash-screen");
   const chatWindow = document.getElementById("monad-chat-window");
@@ -823,6 +1218,15 @@ document.addEventListener("DOMContentLoaded", () => {
   const inputField = document.getElementById("monad-input-text");
   const sendBtn = document.getElementById("monad-send-btn");
   const clearBtn = document.getElementById("clear-chat-btn");
+
+  // Voice UI Controls
+  const micBtn = document.getElementById("monad-mic-btn");
+  const liveBtn = document.getElementById("monad-live-btn");
+  const ttsToggleBtn = document.getElementById("voice-tts-toggle");
+  const voiceEndBtn = document.getElementById("voice-end-btn");
+  const voiceMuteBtn = document.getElementById("voice-mute-btn");
+  const voiceLangBtn = document.getElementById("voice-lang-btn");
+  const voiceOrbWrap = document.getElementById("voice-orb-container");
 
   let chatInitialized = false;
 
@@ -842,6 +1246,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function closeChatUI() {
+    VoiceEngine.closeLiveMode();
+    VoiceEngine.stopSpeaking();
     chatWindow.classList.remove("active-chat");
     chatWindow.classList.add("hidden-chat");
     splashScreen.classList.remove("fade-out");
@@ -852,6 +1258,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (initiateBtn) {
     initiateBtn.addEventListener("click", (e) => {
       e.preventDefault();
+      VoiceEngine.unlockAudio();
       if (window.location.hash !== "#chat") history.pushState({ page: "chat" }, "Chat", "#chat");
       openChatUI();
     });
@@ -873,7 +1280,7 @@ document.addEventListener("DOMContentLoaded", () => {
     else openChatUI();
   });
 
-  if (sendBtn) sendBtn.addEventListener("click", handleChat);
+  if (sendBtn) sendBtn.addEventListener("click", () => handleChat());
   if (inputField) {
     inputField.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
@@ -883,5 +1290,14 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   if (clearBtn) clearBtn.addEventListener("click", clearChat);
+
+  // Wire Gemini-style Voice Events
+  if (micBtn) micBtn.addEventListener("click", () => VoiceEngine.toggleDictation());
+  if (liveBtn) liveBtn.addEventListener("click", () => VoiceEngine.openLiveMode());
+  if (ttsToggleBtn) ttsToggleBtn.addEventListener("click", () => VoiceEngine.toggleAutoSpeak());
+  if (voiceEndBtn) voiceEndBtn.addEventListener("click", () => VoiceEngine.closeLiveMode());
+  if (voiceMuteBtn) voiceMuteBtn.addEventListener("click", () => VoiceEngine.toggleLiveMute());
+  if (voiceLangBtn) voiceLangBtn.addEventListener("click", () => VoiceEngine.toggleLanguage());
+  if (voiceOrbWrap) voiceOrbWrap.addEventListener("click", () => VoiceEngine.handleOrbTap());
 });
 
