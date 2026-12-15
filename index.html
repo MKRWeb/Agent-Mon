@@ -5,31 +5,31 @@
   <!-- Crucial for Mobile: Prevents auto-zoom on input tap and fits notches -->
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=0, viewport-fit=cover">
   <title>Agent Mon</title>
-  
+
   <link rel="stylesheet" href="style.css">
 </head>
 
 <body>
-  
+
   <!-- INTERFACE 1: SPLASH SCREEN -->
   <div id="monad-splash-screen">
     <div class="splash-corners">
       <div class="corner top-left">MONAD-01 ◆ LOCKED</div>
       <div class="corner top-right">X 0904<br>Y 1000</div>
-      <div class="corner bottom-left">MONAD / AGENT · v1.0</div>
+      <div class="corner bottom-left">MONAD / AGENT · v6.5</div>
       <div class="corner bottom-right synced">SYNCED</div>
     </div>
-    
+
     <div class="splash-content">
       <div class="splash-subtitle">MONAD × PARALLEL EVM</div>
-      
+
       <div class="splash-logo-container">
         <img src="monad-logo.png" class="big-monad-logo" alt="Monad Logo" />
       </div>
-      
+
       <h1 class="splash-title">AGENT Mon</h1>
       <div class="splash-powered">POWERED BY 10,000 TPS</div>
-      
+
       <button id="initiate-btn">[ INITIATE GMONAD ]</button>
     </div>
   </div>
@@ -39,29 +39,91 @@
     <div id="monad-title-bar">
       <div class="app-header-left">
         <span id="back-to-splash-btn" title="Return to Home">❮</span>
-        
+
         <div class="bot-avatar">
           <img src="monad-logo.png" alt="Monad Logo" />
         </div>
         <span class="glitch-title">Agent Mon</span>
       </div>
       <div class="app-header-right">
+        <button id="voice-tts-toggle" class="header-icon-btn" title="Toggle Auto-Speak Replies" aria-label="Toggle Voice Replies">🔇</button>
         <span id="clear-chat-btn" title="Clear Terminal">🧹</span>
       </div>
     </div>
-    
+
     <div id="monad-chat-box">
       <div class="monad-msg-row" id="default-greeting">
         <span class="monad-bot-bubble" id="greeting-bubble"></span>
       </div>
     </div>
-    
+
     <div id="monad-input-footer">
-      <input id="monad-input-text" placeholder="Execute command..." type="text" autocomplete="off" />
-      <button id="monad-send-btn">&#10148;</button>
+      <button id="monad-mic-btn" class="voice-btn" title="Voice Input (Dictate)" aria-label="Voice Input">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+          <line x1="12" y1="19" x2="12" y2="22"/>
+        </svg>
+      </button>
+
+      <input id="monad-input-text" placeholder="Ask or tap mic..." type="text" autocomplete="off" />
+
+      <button id="monad-live-btn" class="voice-btn live-trigger" title="Agent Mon Live (Hands-Free Voice)" aria-label="Start Live Voice Mode">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <line x1="4" y1="10" x2="4" y2="14"/>
+          <line x1="8" y1="6" x2="8" y2="18"/>
+          <line x1="12" y1="3" x2="12" y2="21"/>
+          <line x1="16" y1="6" x2="16" y2="18"/>
+          <line x1="20" y1="10" x2="20" y2="14"/>
+        </svg>
+      </button>
+
+      <button id="monad-send-btn" aria-label="Send">&#10148;</button>
+    </div>
+  </div>
+
+  <!-- INTERFACE 3: GEMINI LIVE-STYLE FULLSCREEN VOICE OVERLAY -->
+  <div id="monad-voice-overlay" class="voice-overlay hidden-voice" aria-hidden="true">
+    <div class="voice-top-bar">
+      <div class="voice-badge">
+        <span class="voice-dot"></span>
+        <span>AGENT MON LIVE</span>
+      </div>
+      <button id="voice-lang-btn" class="voice-lang-pill" title="Switch Speech Language">EN / বাং</button>
+    </div>
+
+    <div class="voice-center-stage">
+      <div id="voice-orb-container" class="voice-orb-wrap state-idle" title="Tap to interrupt or speak">
+        <div class="voice-ring ring-1"></div>
+        <div class="voice-ring ring-2"></div>
+        <div class="voice-orb">
+          <img src="monad-logo.png" alt="Agent Mon Orb" />
+        </div>
+      </div>
+
+      <div id="voice-status-text" class="voice-status">Listening...</div>
+      <div id="voice-live-caption" class="voice-caption">Speak naturally — I'm listening.</div>
+    </div>
+
+    <div class="voice-controls">
+      <button id="voice-mute-btn" class="voice-ctrl-btn" title="Pause / Resume Mic" aria-label="Mute or Unmute">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+          <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+          <line x1="12" y1="19" x2="12" y2="22"/>
+        </svg>
+      </button>
+
+      <button id="voice-end-btn" class="voice-ctrl-btn end-call" title="End Live Voice" aria-label="End Live Voice">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18"/>
+          <line x1="6" y1="6" x2="18" y2="18"/>
+        </svg>
+      </button>
     </div>
   </div>
 
   <script src="script.js"></script>
 </body>
 </html>
+
