@@ -1,7 +1,8 @@
 // ============================================================================
-// AGENT MON — COGNITIVE ENGINE v5.0 (AGENTIC MULTILINGUAL WEB-SEARCH AI)
-// Fixes Banglish/Bengali query blindness, follow-up context loss, and stale
-// LLM hallucinations using a 2-step Agentic Search Planner + Live Web RAG.
+// AGENT MON — COGNITIVE ENGINE v6.0 (LIVE INFOBOX + AGENTIC MULTILINGUAL RAG)
+// Fixes the exact bug where Wikipedia /summary omitted current officeholders
+// (PMs, Presidents, CEOs, latest versions) by extracting live Wikipedia
+// Section-0 Infoboxes + Search Snippets + GDELT News + CoinGecko + Open-Meteo.
 // Drop-in replacement for script.js (100% compatible with index.html & style.css).
 // ============================================================================
 
@@ -61,17 +62,17 @@ const _cg = "WU9VUl9DT0lOR0VDS09fQVBJX0tFWV9IRVJF";
 const AI_CONFIG = Object.freeze({
   endpoint: "https://gen.pollinations.ai/v1/chat/completions",
   primaryModel: "openai",
-  webModels: ["searchgpt", "openai-search", "openai"],
   timeoutMs: 28000,
-  plannerTimeoutMs: 8000,
+  plannerTimeoutMs: 8500,
   maxHistoryMessages: 20,
   maxHistoryChars: 14500
 });
 
 const STORAGE_KEYS = Object.freeze({
-  messages: "agentMon_memory_v5",
-  profile: "agentMon_profile_v5",
-  summary: "agentMon_summary_v5",
+  messages: "agentMon_memory_v6",
+  profile: "agentMon_profile_v6",
+  summary: "agentMon_summary_v6",
+  legacyV5: "agentMon_memory_v5",
   legacyV4: "agentMon_memory_v4",
   legacyV3: "agentMon_memory_v3",
   legacyV2: "agentMon_memory_v2",
@@ -79,7 +80,7 @@ const STORAGE_KEYS = Object.freeze({
 });
 
 const DEFAULT_GREETING =
-  "gmonad! 💜 Agent Mon v5.0 online. Ask me anything in English, Bangla, or Banglish—I rewrite & verify live web data in real time and remember our full conversation.";
+  "gmonad! 💜 Agent Mon v6.0 online. Ask me anything in English, Bangla, or Banglish—I extract live Wikipedia Infoboxes, global news, crypto & weather data in real time and remember our conversation.";
 
 let isTyping = false;
 
@@ -93,8 +94,7 @@ const MemoryEngine = {
     try {
       const savedMsgs =
         localStorage.getItem(STORAGE_KEYS.messages) ||
-        localStorage.getItem(STORAGE_KEYS.legacyV4) ||
-        localStorage.getItem(STORAGE_KEYS.legacyV3);
+        localStorage.getItem(STORAGE_KEYS.legacyV5);
       const savedProfile = localStorage.getItem(STORAGE_KEYS.profile);
       const savedSummary = localStorage.getItem(STORAGE_KEYS.summary);
 
@@ -193,9 +193,6 @@ const MemoryEngine = {
 };
 
 // --- 4. STEP 1: AGENTIC MULTILINGUAL SEARCH PLANNER ---
-// Solves Banglish ("2026 er pm"), Bengali ("বর্তমান প্রধানমন্ত্রী কে"), and
-// short follow-ups by rewriting them into a crisp English search plan using
-// recent conversation context BEFORE hitting live web APIs.
 function isPureCasualChitchat(text) {
   const clean = text.trim().toLowerCase();
   const words = clean.split(/\s+/).filter(Boolean).length;
@@ -207,7 +204,7 @@ function isPureCasualChitchat(text) {
 
 async function planSearchWithLLM(userQuery, recentMessages) {
   if (isPureCasualChitchat(userQuery)) {
-    return { needsWeb: false, searchQuery: "", cryptoId: null, city: null, isoDate: null, isFuture: false };
+    return { needsWeb: false, wikiQuery: "", newsQuery: "", cryptoId: null, city: null, isoDate: null, isFuture: false };
   }
 
   const today = new Date().toISOString().slice(0, 10);
@@ -217,11 +214,11 @@ async function planSearchWithLLM(userQuery, recentMessages) {
     .join("\n");
 
   const plannerPrompt = [
-    `Today is ${today}. You are a search query planner.`,
-    "Given the recent chat and the latest user message (which may be in English, Bengali, Banglish, or a short follow-up), output ONLY a valid JSON object with these exact keys:",
-    `{"needsWeb": boolean, "searchQuery": "clean standalone English search query (max 8 words, resolving all pronouns/context from chat history)", "cryptoId": "coingecko coin id like bitcoin/ethereum/solana/monad or null", "city": "city name if asking weather else null", "isoDate": "YYYY-MM-DD if asking about a specific past date else null", "isFuture": boolean}`,
-    "Set needsWeb=true for ANY factual, political, leader/PM/president, news, sports, tech, release, current event, historical, or prediction question.",
-    "Output ONLY raw JSON. No markdown fences, no explanation."
+    `Today is ${today}. You are a precise search query planner.`,
+    "Given the recent chat and the latest user message (which may be English, Bangla, Banglish, or a follow-up), output ONLY raw valid JSON:",
+    `{"needsWeb": boolean, "wikiQuery": "exact English Wikipedia article title/topic (e.g. 'Prime Minister of Bangladesh', 'President of the United States', 'OpenAI')", "newsQuery": "short English news search keywords (max 6 words)", "cryptoId": "coingecko coin id like bitcoin/ethereum/solana/monad or null", "city": "city name if asking weather else null", "isoDate": "YYYY-MM-DD if asking about a specific past date else null", "isFuture": boolean}`,
+    "Set needsWeb=true for ANY factual, political, leader/PM/president, news, sports, tech, company, historical, or prediction question.",
+    "Output ONLY raw JSON. No markdown, no commentary."
   ].join("\n");
 
   const controller = new AbortController();
@@ -237,7 +234,7 @@ async function planSearchWithLLM(userQuery, recentMessages) {
       body: JSON.stringify({
         model: AI_CONFIG.primaryModel,
         temperature: 0,
-        max_tokens: 160,
+        max_tokens: 180,
         messages: [
           { role: "system", content: plannerPrompt },
           { role: "user", content: `RECENT CHAT:\n${historySnippet}\n\nLATEST USER MESSAGE:\n${userQuery}` }
@@ -255,7 +252,8 @@ async function planSearchWithLLM(userQuery, recentMessages) {
         const parsed = JSON.parse(jsonMatch[0]);
         return {
           needsWeb: Boolean(parsed.needsWeb),
-          searchQuery: typeof parsed.searchQuery === "string" ? parsed.searchQuery.trim() : "",
+          wikiQuery: typeof parsed.wikiQuery === "string" ? parsed.wikiQuery.trim() : "",
+          newsQuery: typeof parsed.newsQuery === "string" ? parsed.newsQuery.trim() : "",
           cryptoId: typeof parsed.cryptoId === "string" && parsed.cryptoId !== "null" ? parsed.cryptoId.toLowerCase() : null,
           city: typeof parsed.city === "string" && parsed.city !== "null" ? parsed.city.trim() : null,
           isoDate: typeof parsed.isoDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.isoDate) ? parsed.isoDate : null,
@@ -267,10 +265,10 @@ async function planSearchWithLLM(userQuery, recentMessages) {
     clearTimeout(timer);
   }
 
-  // Fallback heuristic if planner times out: still trigger web search on non-casual queries
   return {
     needsWeb: true,
-    searchQuery: userQuery.slice(0, 80),
+    wikiQuery: userQuery.slice(0, 70),
+    newsQuery: userQuery.slice(0, 70),
     cryptoId: null,
     city: null,
     isoDate: null,
@@ -278,8 +276,8 @@ async function planSearchWithLLM(userQuery, recentMessages) {
   };
 }
 
-// --- 5. STEP 2: PARALLEL LIVE WEB, ARCHIVE & QUANTITATIVE DATA EXTRACTORS ---
-async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 7500) {
+// --- 5. STEP 2: LIVE WIKIPEDIA INFOBOX + NEWS + CRYPTO + WEATHER EXTRACTORS ---
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -291,6 +289,123 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 7500) {
     clearTimeout(timer);
     return null;
   }
+}
+
+// Cleans raw MediaWiki Infobox wikitext into crisp, readable "Key: Value" facts
+function extractCleanInfobox(wikitext) {
+  if (!wikitext || typeof wikitext !== "string") return "";
+  const lines = wikitext.split("\n");
+  const facts = [];
+
+  // Key infobox fields that hold live ground truth (incumbents, leaders, CEOs, versions, dates)
+  const priorityKeyRegex = /^\|\s*(incumbent|incumbentsince|acting|leader_title\d*|leader_name\d*|head_of_government|prime_minister|president|chief_adviser|chancellor|monarch|officeholder|ceo|key_people|founder|founders|latest_release_version|latest_release_date|population_estimate|gdp_nominal|status|successor|predecessor|appointer|term_start)\s*=\s*(.+)$/i;
+
+  for (const rawLine of lines) {
+    const m = rawLine.match(priorityKeyRegex);
+    if (!m) continue;
+    const key = m[1].trim();
+    let val = m[2].trim();
+
+    // Strip wiki refs, HTML comments, templates, and wiki link brackets
+    val = val
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<ref[^>]*>[\s\S]*?<\/ref>/gi, "")
+      .replace(/<ref[^/>]*\/>/gi, "")
+      .replace(/<br\s*\/?>/gi, ", ")
+      .replace(/<[^>]+>/g, "")
+      .replace(/\[\[(?:[^|\]]*\|)?([^\]]+)\]\]/g, "$1")
+      .replace(/\{\{(?:nowrap|small|plainlist|ubl|unbulleted list|hlist)\|([^}]+)\}\}/gi, "$1")
+      .replace(/\{\{start date[^|]*\|(\d{4})\|(\d{1,2})\|(\d{1,2})[^}]*\}\}/gi, "$1-$2-$3")
+      .replace(/\{\{[^}]+\}\}/g, "")
+      .replace(/'{2,3}/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (val && val.length > 1 && val.length < 220) {
+      facts.push(`${key}: ${val}`);
+    }
+    if (facts.length >= 14) break;
+  }
+
+  return facts.join(" | ");
+}
+
+// Fetches Wikipedia Search Snippets + Live Section-0 Infobox + Intro Extract (100% CORS)
+async function fetchWikipediaWithInfobox(wikiQuery) {
+  if (!wikiQuery || wikiQuery.length < 2) return null;
+
+  const search = await fetchJsonWithTimeout(
+    `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(wikiQuery)}&srlimit=3&utf8=&format=json&origin=*`,
+    {},
+    6500
+  );
+  const hits = search?.query?.search;
+  if (!Array.isArray(hits) || hits.length === 0) return null;
+
+  const titles = hits.slice(0, 2).map((h) => h.title).join("|");
+
+  // Single fast API call gets BOTH Section 0 raw wikitext (Infobox!) AND plain-text intro
+  const detail = await fetchJsonWithTimeout(
+    `https://en.wikipedia.org/w/api.php?action=query&prop=revisions|extracts&rvprop=content&rvsection=0&rvslots=main&exintro=1&explaintext=1&redirects=1&titles=${encodeURIComponent(titles)}&format=json&origin=*`,
+    {},
+    7500
+  );
+
+  const pages = detail?.query?.pages ? Object.values(detail.query.pages) : [];
+  const blocks = [];
+
+  for (const page of pages) {
+    if (!page || page.missing) continue;
+    const wikitext = page?.revisions?.[0]?.slots?.main?.["*"] || page?.revisions?.[0]?.["*"] || "";
+    const infobox = extractCleanInfobox(wikitext);
+    const intro = (page.extract || "").slice(0, 600).trim();
+
+    const parts = [`[WIKIPEDIA LIVE: ${page.title}]`];
+    if (infobox) parts.push(`INFOBOX (LIVE GROUND TRUTH): ${infobox}`);
+    if (intro) parts.push(`SUMMARY: ${intro}`);
+    blocks.push(parts.join("\n"));
+  }
+
+  // Also include search snippets in case the answer is in a body section
+  const snippetLines = hits
+    .slice(0, 3)
+    .map((h) => `• ${h.title}: ${(h.snippet || "").replace(/<[^>]+>/g, "")}`)
+    .join("\n");
+  if (snippetLines) blocks.push(`[WIKIPEDIA SEARCH SNIPPETS]\n${snippetLines}`);
+
+  return blocks.length ? blocks.join("\n\n") : null;
+}
+
+async function fetchLiveNews(newsQuery) {
+  if (!newsQuery || newsQuery.length < 2) return null;
+  const [gdelt, hn] = await Promise.allSettled([
+    fetchJsonWithTimeout(
+      `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(newsQuery)}&mode=ArtList&maxrecords=5&sort=DateDesc&format=json`,
+      {},
+      6500
+    ),
+    fetchJsonWithTimeout(
+      `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(newsQuery)}&tags=story&hitsPerPage=3`,
+      {},
+      5500
+    )
+  ]);
+
+  const lines = [];
+  if (gdelt.status === "fulfilled" && Array.isArray(gdelt.value?.articles)) {
+    for (const art of gdelt.value.articles.slice(0, 5)) {
+      if (art.title) {
+        const d = art.seendate ? art.seendate.slice(0, 8).replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3") : "recent";
+        lines.push(`• [News ${d} | ${art.domain || "web"}] ${art.title}`);
+      }
+    }
+  }
+  if (hn.status === "fulfilled" && Array.isArray(hn.value?.hits)) {
+    for (const hit of hn.value.hits.slice(0, 3)) {
+      if (hit.title) lines.push(`• [HN ${(hit.created_at || "").slice(0, 10)}] ${hit.title}`);
+    }
+  }
+  return lines.length ? `[LIVE GLOBAL NEWS HEADLINES]\n${lines.join("\n")}` : null;
 }
 
 function formatUsd(num) {
@@ -398,81 +513,17 @@ async function fetchWeatherData(city, isoDate) {
   return `[LIVE & 5-DAY WEATHER — Open-Meteo] ${label}: ${cur.temperature_2m}°C (feels ${cur.apparent_temperature}°C), Humidity ${cur.relative_humidity_2m}%, Wind ${cur.wind_speed_10m} km/h. Forecast: ${days.join(" | ")}`;
 }
 
-// Fetches top 2 Wikipedia articles (extracts + search snippets) — always up-to-date on current leaders, events, etc.
-async function fetchWikipediaDeep(searchQuery) {
-  if (!searchQuery || searchQuery.length < 2) return null;
-  const search = await fetchJsonWithTimeout(
-    `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQuery)}&srlimit=3&utf8=&format=json&origin=*`,
-    {},
-    6500
-  );
-  const hits = search?.query?.search;
-  if (!Array.isArray(hits) || hits.length === 0) return null;
-
-  // Fetch full intro extracts for top 2 matching pages in parallel
-  const summaries = await Promise.allSettled(
-    hits.slice(0, 2).map((h) =>
-      fetchJsonWithTimeout(
-        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(h.title.replace(/\s+/g, "_"))}`,
-        {},
-        6000
-      )
-    )
-  );
-
-  const blocks = [];
-  for (const s of summaries) {
-    if (s.status === "fulfilled" && s.value?.extract) {
-      blocks.push(`[WIKIPEDIA LIVE: ${s.value.title}]\n${s.value.extract.slice(0, 750)}`);
-    }
-  }
-  return blocks.length ? blocks.join("\n\n") : null;
-}
-
-// Fetches live global news (GDELT 2.0) + tech news (HN Algolia)
-async function fetchLiveNews(searchQuery) {
-  if (!searchQuery || searchQuery.length < 2) return null;
-  const [gdelt, hn] = await Promise.allSettled([
-    fetchJsonWithTimeout(
-      `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(searchQuery)}&mode=ArtList&maxrecords=5&sort=DateDesc&format=json`,
-      {},
-      6500
-    ),
-    fetchJsonWithTimeout(
-      `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(searchQuery)}&tags=story&hitsPerPage=3`,
-      {},
-      5500
-    )
-  ]);
-
-  const lines = [];
-  if (gdelt.status === "fulfilled" && Array.isArray(gdelt.value?.articles)) {
-    for (const art of gdelt.value.articles.slice(0, 5)) {
-      if (art.title) {
-        const d = art.seendate ? art.seendate.slice(0, 8).replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3") : "recent";
-        lines.push(`• [News ${d} | ${art.domain || "web"}] ${art.title}`);
-      }
-    }
-  }
-  if (hn.status === "fulfilled" && Array.isArray(hn.value?.hits)) {
-    for (const hit of hn.value.hits.slice(0, 3)) {
-      if (hit.title) {
-        lines.push(`• [HN ${(hit.created_at || "").slice(0, 10)}] ${hit.title}`);
-      }
-    }
-  }
-  return lines.length ? `[LIVE GLOBAL NEWS HEADLINES]\n${lines.join("\n")}` : null;
-}
-
 async function gatherOnlineIntelligence(plan, statusCallback) {
   const tasks = [];
   if (plan.cryptoId) tasks.push(fetchCryptoData(plan.cryptoId, plan.isoDate, plan.isFuture));
   if (plan.city) tasks.push(fetchWeatherData(plan.city, plan.isoDate));
 
-  if (plan.needsWeb && plan.searchQuery) {
-    if (statusCallback) statusCallback(`> searching live web: "${plan.searchQuery}"...`);
-    tasks.push(fetchWikipediaDeep(plan.searchQuery));
-    tasks.push(fetchLiveNews(plan.searchQuery));
+  if (plan.needsWeb) {
+    const wq = plan.wikiQuery || plan.newsQuery;
+    const nq = plan.newsQuery || plan.wikiQuery;
+    if (statusCallback && wq) statusCallback(`> verifying live data: "${wq}"...`);
+    if (wq) tasks.push(fetchWikipediaWithInfobox(wq));
+    if (nq) tasks.push(fetchLiveNews(nq));
   }
 
   if (tasks.length === 0) return [];
@@ -501,12 +552,12 @@ function buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks) {
   const sections = [
     "You are Agent Mon — a sharp, warm, and genuinely intelligent AI assistant native to the Monad ecosystem.",
     `CURRENT REAL-WORLD DATE & TIME: ${nowStr}.`,
-    "CRITICAL RULES:",
-    "- Reply in the SAME language/style the user used (e.g., if they write in Bangla or Banglish, reply naturally in Bangla/Banglish; if English, reply in English).",
-    "- NEVER ask the user to clarify their timezone or what 'current' means—'current' ALWAYS means TODAY (" + nowStr + ").",
-    "- NEVER rely on outdated pre-2025 political/world-event training data when LIVE ONLINE DATA is provided below. The LIVE ONLINE DATA below is your ground truth—trust it completely over older memory.",
+    "CRITICAL GROUNDING RULES:",
+    "- Reply in the SAME language/style the user used (Bangla, Banglish, or English).",
+    "- ALWAYS trust the `INFOBOX (LIVE GROUND TRUTH)` and `LIVE ONLINE DATA` below over your own older training memory. If the Infobox lists an `incumbent`, `prime_minister`, `chief_adviser`, `president`, or `leader_name`, that is the verified current truth.",
+    "- NEVER ask the user to clarify their timezone or what 'current' means.",
     "- If the user asks for a future prediction/forecast, ground it in the live data/trends below and present realistic Base, Upside, and Downside scenarios.",
-    "- Be direct, concise, and natural. Avoid robotic filler ('Great question!', 'As an AI...'). Use **bold** for key terms and `- ` for bullets. No `###` headers or raw HTML."
+    "- Be direct, concise, and natural. Use **bold** for key names/facts and `- ` for bullets. No `###` headers or raw HTML."
   ];
 
   if (MemoryEngine.profile.name) {
@@ -520,7 +571,7 @@ function buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks) {
   }
   if (liveDataBlocks.length) {
     sections.push(
-      "LIVE ONLINE DATA FETCHED RIGHT NOW (GROUND TRUTH — OVERRIDES OLD MEMORY):\n\n" +
+      "LIVE ONLINE DATA EXTRACTED RIGHT NOW (OVERRIDES ALL OLD TRAINING MEMORY):\n\n" +
       liveDataBlocks.join("\n\n")
     );
   }
@@ -529,47 +580,39 @@ function buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks) {
 }
 
 async function queryFinalLLM(systemPrompt, conversationMessages, needsWeb) {
-  const modelsToTry = needsWeb ? AI_CONFIG.webModels : [AI_CONFIG.primaryModel];
-  let lastError = null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AI_CONFIG.timeoutMs);
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), AI_CONFIG.timeoutMs);
+  try {
+    const response = await fetch(AI_CONFIG.endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + atob(_0x1a)
+      },
+      body: JSON.stringify({
+        model: AI_CONFIG.primaryModel,
+        temperature: needsWeb ? 0.25 : 0.72,
+        max_tokens: 900,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...conversationMessages
+        ]
+      }),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
 
-    try {
-      const response = await fetch(AI_CONFIG.endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + atob(_0x1a)
-        },
-        body: JSON.stringify({
-          model: modelsToTry[i],
-          temperature: needsWeb ? 0.35 : 0.72,
-          max_tokens: 900,
-          messages: [
-            { role: "system", content: systemPrompt },
-            ...conversationMessages
-          ]
-        }),
-        signal: controller.signal
-      });
-      clearTimeout(timer);
-
-      if (response.ok) {
-        const data = await response.json();
-        const content = data?.choices?.[0]?.message?.content;
-        if (content && content.trim()) {
-          return sanitizeModelText(content);
-        }
-      }
-      lastError = new Error(`HTTP ${response.status}`);
-    } catch (err) {
-      clearTimeout(timer);
-      lastError = err;
+    if (response.ok) {
+      const data = await response.json();
+      const content = data?.choices?.[0]?.message?.content;
+      if (content && content.trim()) return sanitizeModelText(content);
     }
+    throw new Error(`HTTP ${response.status}`);
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
   }
-  throw lastError || new Error("Network failure");
 }
 
 function sanitizeModelText(raw) {
@@ -729,16 +772,18 @@ async function handleChat() {
     typingDiv.innerHTML = `<span class="monad-bot-bubble typing-indicator">${msg}</span>`;
   };
 
-  // STEP 1: Agentic Multilingual Search Planner (resolves Banglish/Bengali + follow-ups)
+  // STEP 1: Agentic Multilingual Search Planner
   const plan = await planSearchWithLLM(userVal, priorHistory);
 
-  // STEP 2: Fetch Live Web Data (Wikipedia + GDELT News + CoinGecko + Open-Meteo)
-  const ragFacts = retrieveMonadContext(userVal + " " + plan.searchQuery);
+  // STEP 2: Extract Live Wikipedia Infobox + Global News + Crypto + Weather
+  const ragFacts = retrieveMonadContext(userVal + " " + plan.wikiQuery);
   const liveDataBlocks = await gatherOnlineIntelligence(plan, setStatus);
 
-  if (plan.needsWeb) setStatus("> synthesizing verified answer...");
+  if (plan.needsWeb) {
+    setStatus(liveDataBlocks.length > 0 ? "> synthesizing verified live data..." : "> thinking...");
+  }
 
-  // STEP 3: Grounded Final LLM Response
+  // STEP 3: Grounded Final LLM Synthesis
   const systemPrompt = buildFinalSystemPrompt(plan, ragFacts, liveDataBlocks);
   const contextWindow = MemoryEngine.getContextWindow();
 
@@ -747,7 +792,7 @@ async function handleChat() {
     reply = await queryFinalLLM(systemPrompt, contextWindow, plan.needsWeb);
   } catch (_) {
     reply = liveDataBlocks.length
-      ? `Here's the live data I found directly:\n\n${liveDataBlocks.join("\n\n")}`
+      ? `Here's the live data I extracted directly:\n\n${liveDataBlocks.join("\n\n")}`
       : "Temporary network snag reaching the AI backend. Please retry in a moment.";
   }
 
@@ -765,7 +810,7 @@ async function handleChat() {
 // --- 9. DOM READY & SPA ROUTING ---
 document.addEventListener("DOMContentLoaded", () => {
   console.log(
-    "%c AGENT MON · COGNITIVE ENGINE v5.0 (AGENTIC WEB SEARCH) ",
+    "%c AGENT MON · COGNITIVE ENGINE v6.0 (LIVE INFOBOX RAG) ",
     "background: #8D6BFF; color: white; font-size: 15px; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
   );
 
